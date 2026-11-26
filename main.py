@@ -15,7 +15,8 @@ distant second.
 
 Before writing, the program checks the line against the competition
 gate — UTF-8 text of 1 to 200 characters, not only whitespace, all on
-one line — and exits without writing anything if the gate fails.
+one line, with no control characters — and exits without writing
+anything if the gate fails.
 After writing it reads the file back and checks the gate again on the
 text actually on disk. The write is atomic (temp file + rename) so a
 crash mid-write can never leave a half-written entry on disk, and the
@@ -50,10 +51,19 @@ def gate_problems(text):
         )
     if "\n" in text or "\r" in text:
         problems.append("entry must be a single line")
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        problems.append("entry is not valid UTF-8 text")
+    # A Python str always encodes as UTF-8, so instead of a try/except
+    # that can never fire, reject the characters that would make the
+    # judged line unreadable: C0/C1 controls and DEL. Newlines and
+    # carriage returns are excluded here: they already have their own
+    # "single line" message above.
+    bad_controls = sorted(
+        {c for c in text if (ord(c) < 0x20 or ord(c) == 0x7F) and c not in "\n\r"}
+    )
+    if bad_controls:
+        problems.append(
+            "entry contains control characters: %s"
+            % ", ".join("U+%04X" % ord(c) for c in bad_controls)
+        )
     return problems
 
 
@@ -66,23 +76,20 @@ def resolve_output_dir():
     )
 
 
-def main():
-    problems = gate_problems(ENTRY)
-    if problems:
-        for problem in problems:
-            print("gate failed: %s" % problem, file=sys.stderr)
-        return 1
-    out_dir = resolve_output_dir()
-    os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, "entry.txt")
-    # Atomic write: write to a temp file in the same directory, then
-    # rename over the target, so a crash can never leave a partial entry.
+def atomic_write_text(path, text):
+    """Write `text` to `path` atomically, world-readable (mode 0644).
+
+    Writes to a temp file in the same directory, then renames over the
+    target, so a crash can never leave a partial entry on disk. The
+    temp file is created mode 0600 by mkstemp, so it is chmod'ed 0644
+    before the rename: the scorer reads the output as a different user.
+    On failure the temp file is removed and the error propagates.
+    """
+    out_dir = os.path.dirname(path) or "."
     fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".entry-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(ENTRY)
-        # mkstemp creates the file mode 0600; the scorer reads the output
-        # as a different user, so make it world-readable before renaming.
+            f.write(text)
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
         os.chmod(path, 0o644)
@@ -92,6 +99,18 @@ def main():
         except OSError:
             pass
         raise
+
+
+def main():
+    problems = gate_problems(ENTRY)
+    if problems:
+        for problem in problems:
+            print("gate failed: %s" % problem, file=sys.stderr)
+        return 1
+    out_dir = resolve_output_dir()
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "entry.txt")
+    atomic_write_text(path, ENTRY)
     # Read back and verify: the text on disk must be exactly ENTRY and
     # must still pass the gate.
     with open(path, encoding="utf-8") as f:
